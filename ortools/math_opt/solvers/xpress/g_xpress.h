@@ -124,6 +124,18 @@ class Xpress {
                          absl::Span<double const> bndval);
   absl::Status ChgColType(absl::Span<int const> colind,
                           absl::Span<char const> coltype);
+  // Changes objective coefficients. Column -1 is the objective constant, which
+  // Xpress stores negated.
+  absl::Status ChgObj(absl::Span<int const> colind,
+                      absl::Span<double const> objcoef);
+  absl::Status ChgRowType(absl::Span<int const> rowind,
+                          absl::Span<char const> rowtype);
+  absl::Status ChgRhs(absl::Span<int const> rowind,
+                      absl::Span<double const> rhs);
+  absl::Status ChgRhsRange(absl::Span<int const> rowind,
+                           absl::Span<double const> rng);
+  absl::Status DelRows(absl::Span<int const> rowind);
+  absl::Status DelCols(absl::Span<int const> colind);
 
   void Terminate();
 

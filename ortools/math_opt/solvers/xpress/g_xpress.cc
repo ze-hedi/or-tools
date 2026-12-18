@@ -716,4 +716,65 @@ absl::Status Xpress::ChgColType(absl::Span<int const> colind,
                                  colind.data(), coltype.data()));
 }
 
+absl::Status Xpress::ChgObj(absl::Span<int const> colind,
+                            absl::Span<double const> objcoef) {
+  if (colind.size() != objcoef.size())
+    return absl::InvalidArgumentError("inconsistent data to ChgObj()");
+  if (checkInt32Overflow(colind.size()))
+    return absl::InvalidArgumentError(
+        "XPRESS cannot handle more than 2^31 objective changes");
+  return ToStatus(XPRSchgobj(xpress_model_, static_cast<int>(colind.size()),
+                             colind.data(), objcoef.data()));
+}
+
+absl::Status Xpress::ChgRowType(absl::Span<int const> rowind,
+                                absl::Span<char const> rowtype) {
+  if (rowind.size() != rowtype.size())
+    return absl::InvalidArgumentError("inconsistent data to ChgRowType()");
+  if (checkInt32Overflow(rowind.size()))
+    return absl::InvalidArgumentError(
+        "XPRESS cannot handle more than 2^31 row type changes");
+  return ToStatus(XPRSchgrowtype(xpress_model_, static_cast<int>(rowind.size()),
+                                 rowind.data(), rowtype.data()));
+}
+
+absl::Status Xpress::ChgRhs(absl::Span<int const> rowind,
+                            absl::Span<double const> rhs) {
+  if (rowind.size() != rhs.size())
+    return absl::InvalidArgumentError("inconsistent data to ChgRhs()");
+  if (checkInt32Overflow(rowind.size()))
+    return absl::InvalidArgumentError(
+        "XPRESS cannot handle more than 2^31 rhs changes");
+  return ToStatus(XPRSchgrhs(xpress_model_, static_cast<int>(rowind.size()),
+                             rowind.data(), rhs.data()));
+}
+
+absl::Status Xpress::ChgRhsRange(absl::Span<int const> rowind,
+                                 absl::Span<double const> rng) {
+  if (rowind.size() != rng.size())
+    return absl::InvalidArgumentError("inconsistent data to ChgRhsRange()");
+  if (checkInt32Overflow(rowind.size()))
+    return absl::InvalidArgumentError(
+        "XPRESS cannot handle more than 2^31 range changes");
+  return ToStatus(XPRSchgrhsrange(xpress_model_,
+                                  static_cast<int>(rowind.size()),
+                                  rowind.data(), rng.data()));
+}
+
+absl::Status Xpress::DelRows(absl::Span<int const> rowind) {
+  if (checkInt32Overflow(rowind.size()))
+    return absl::InvalidArgumentError(
+        "XPRESS cannot handle more than 2^31 row deletions");
+  return ToStatus(XPRSdelrows(xpress_model_, static_cast<int>(rowind.size()),
+                              rowind.data()));
+}
+
+absl::Status Xpress::DelCols(absl::Span<int const> colind) {
+  if (checkInt32Overflow(colind.size()))
+    return absl::InvalidArgumentError(
+        "XPRESS cannot handle more than 2^31 column deletions");
+  return ToStatus(XPRSdelcols(xpress_model_, static_cast<int>(colind.size()),
+                              colind.data()));
+}
+
 }  // namespace operations_research::math_opt

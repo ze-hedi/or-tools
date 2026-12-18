@@ -138,7 +138,7 @@ INSTANTIATE_TEST_SUITE_P(
         SolverType::kXpress,
         /*lp_algorithm=*/LPAlgorithm::kPrimalSimplex,
         /*supports_iteration_limit=*/true, /*supports_initial_basis=*/false,
-        /*supports_incremental_solve=*/false, /*supports_basis=*/true,
+        /*supports_incremental_solve=*/true, /*supports_basis=*/true,
         /*supports_presolve=*/true, /*check_primal_objective=*/true,
         /*primal_solution_status_always_set=*/true,
         /*dual_solution_status_always_set=*/true)));
@@ -148,12 +148,13 @@ INSTANTIATE_TEST_SUITE_P(
         SolverType::kXpress,
         /*lp_algorithm=*/LPAlgorithm::kDualSimplex,
         /*supports_iteration_limit=*/true, /*supports_initial_basis=*/false,
-        /*supports_incremental_solve=*/false, /*supports_basis=*/true,
+        /*supports_incremental_solve=*/true, /*supports_basis=*/true,
         /*supports_presolve=*/true, /*check_primal_objective=*/true,
         /*primal_solution_status_always_set=*/true,
         /*dual_solution_status_always_set=*/true)));
 
-GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(IncrementalLpTest);
+INSTANTIATE_TEST_SUITE_P(XpressIncrementalLpTest, IncrementalLpTest,
+                         testing::Values(SolverType::kXpress));
 
 INSTANTIATE_TEST_SUITE_P(
     XpressMessageCallbackTest, MessageCallbackTest,
@@ -247,7 +248,8 @@ INSTANTIATE_TEST_SUITE_P(XpressInfeasibleSubsystemTest, InfeasibleSubsystemTest,
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(IpModelSolveParametersTest);
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(IpParameterTest);
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(LargeInstanceIpParameterTest);
-GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(IncrementalMipTest);
+INSTANTIATE_TEST_SUITE_P(XpressIncrementalMipTest, IncrementalMipTest,
+                         testing::Values(SolverType::kXpress));
 
 INSTANTIATE_TEST_SUITE_P(XpressSimpleMipTest, SimpleMipTest,
                          testing::Values(SolverType::kXpress));
