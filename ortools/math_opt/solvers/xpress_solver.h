@@ -164,6 +164,16 @@ class XpressSolver : public SolverInterface {
 
   absl::Status LoadModel(const ModelProto& input_model);
 
+  // Helpers of Update(). CanApplyUpdate() does not modify the model, the others
+  // apply one part of the update.
+  absl::StatusOr<bool> CanApplyUpdate(const ModelUpdateProto& model_update) const;
+  absl::Status UpdateObjective(const ObjectiveUpdatesProto& objective_updates);
+  absl::Status UpdateVariables(const VariableUpdatesProto& variable_updates);
+  absl::Status UpdateLinearConstraints(
+      const LinearConstraintUpdatesProto& constraint_updates);
+  absl::Status DeleteVariablesAndLinearConstraints(
+      const ModelUpdateProto& model_update);
+
   // Fills in result with the values in xpress_values aided by the index
   // conversion from map which should be either variables_map_ or
   // linear_constraints_map_ as appropriate. Only key/value pairs that passes

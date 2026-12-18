@@ -1913,6 +1913,26 @@ absl::Status AddNames(Xpress* xpress, int type, int offset, I begin, I end,
   return absl::OkStatus();
 }
 
+/** Index of each of the size elements once the elements at the sorted indices
+ * deleted are removed, -1 for the deleted elements. Xpress renumbers rows and
+ * columns this way on XPRSdelrows() and XPRSdelcols().
+ */
+std::vector<int> IndexAfterDeletion(int size, absl::Span<const int> deleted) {
+  std::vector<int> new_index(size);
+  auto next_deleted = deleted.begin();
+  int shift = 0;
+  for (int i = 0; i < size; ++i) {
+    if (next_deleted != deleted.end() && *next_deleted == i) {
+      new_index[i] = -1;
+      ++next_deleted;
+      ++shift;
+    } else {
+      new_index[i] = i - shift;
+    }
+  }
+  return new_index;
+}
+
 }  // namespace
 
 constexpr SupportedProblemStructures kXpressSupportedStructures = {
@@ -3204,11 +3224,288 @@ absl::StatusOr<TerminationProto> XpressSolver::ConvertTerminationReason(
                             "Unknown error");
 }
 
-absl::StatusOr<bool> XpressSolver::Update(const ModelUpdateProto&) {
-  // Not implemented yet
-  // We can only update if problem is not in presolved state.
-  // ABSL_RETURN_IF_ERROR(xpress_->PostSolve()) << "XPRSpostsolve() failed";
-  return false;
+absl::StatusOr<bool> XpressSolver::Update(
+    const ModelUpdateProto& model_update) {
+  // Xpress only accepts changes to the original problem, and Solve() leaves a
+  // MIP in presolved state: it defers the postsolve to here.
+  ABSL_RETURN_IF_ERROR(xpress_->PostSolve()) << "XPRSpostsolve() failed";
+  ABSL_ASSIGN_OR_RETURN(const bool can_apply, CanApplyUpdate(model_update));
+  if (!can_apply) {
+    return false;
+  }
+
+  // New variables and constraints are appended, so the indices of the existing
+  // ones stay valid until the deletions, which come last.
+  if (!model_update.new_variables().ids().empty()) {
+    ABSL_RETURN_IF_ERROR(AddNewVariables(model_update.new_variables()));
+  }
+  if (!model_update.new_linear_constraints().ids().empty()) {
+    ABSL_RETURN_IF_ERROR(
+        AddNewLinearConstraints(model_update.new_linear_constraints()));
+  }
+  if (!model_update.linear_constraint_matrix_updates().row_ids().empty()) {
+    ABSL_RETURN_IF_ERROR(
+        ChangeCoefficients(model_update.linear_constraint_matrix_updates()));
+  }
+  ABSL_RETURN_IF_ERROR(UpdateObjective(model_update.objective_updates()));
+  ABSL_RETURN_IF_ERROR(UpdateVariables(model_update.variable_updates()));
+  ABSL_RETURN_IF_ERROR(
+      UpdateLinearConstraints(model_update.linear_constraint_updates()));
+  ABSL_RETURN_IF_ERROR(DeleteVariablesAndLinearConstraints(model_update));
+  return true;
+}
+
+absl::StatusOr<bool> XpressSolver::CanApplyUpdate(
+    const ModelUpdateProto& model_update) const {
+  if (!UpdateIsSupported(model_update, kXpressSupportedStructures)) {
+    return false;
+  }
+  // Only the linear part of the model is updated in place.
+  const auto has_changes = [](const auto& constraint_updates) {
+    return !constraint_updates.deleted_constraint_ids().empty() ||
+           !constraint_updates.new_constraints().empty();
+  };
+  if (has_changes(model_update.quadratic_constraint_updates()) ||
+      has_changes(model_update.second_order_cone_constraint_updates()) ||
+      has_changes(model_update.sos1_constraint_updates()) ||
+      has_changes(model_update.sos2_constraint_updates()) ||
+      has_changes(model_update.indicator_constraint_updates())) {
+    return false;
+  }
+  const AuxiliaryObjectivesUpdatesProto& auxiliary_objectives_updates =
+      model_update.auxiliary_objectives_updates();
+  if (!auxiliary_objectives_updates.deleted_objective_ids().empty() ||
+      !auxiliary_objectives_updates.new_objectives().empty() ||
+      !auxiliary_objectives_updates.objective_updates().empty()) {
+    return false;
+  }
+  const ObjectiveUpdatesProto& objective_updates =
+      model_update.objective_updates();
+  if ((is_multiobj_ && model_update.has_objective_updates()) ||
+      !objective_updates.quadratic_coefficients().row_ids().empty() ||
+      objective_updates.has_priority_update()) {
+    return false;
+  }
+  // Deletions renumber the Xpress rows and columns, which the other structures
+  // also refer to.
+  if ((!model_update.deleted_variable_ids().empty() ||
+       !model_update.deleted_linear_constraint_ids().empty()) &&
+      (is_multiobj_ || !quad_constraints_map_.empty() || !soc_map_.empty() ||
+       !indicator_map_.empty() || !sos1_map_.empty() || !sos2_map_.empty())) {
+    return false;
+  }
+
+  // Integer variables with empty rounded bounds cannot be given to Xpress, see
+  // AddNewVariables(): leave them to a rebuild.
+  if (!empty_integer_bounds_vars_.empty()) {
+    return false;
+  }
+  const VariableUpdatesProto& variable_updates =
+      model_update.variable_updates();
+  if (variable_updates.lower_bounds().ids().empty() &&
+      variable_updates.upper_bounds().ids().empty() &&
+      variable_updates.integers().ids().empty()) {
+    return true;
+  }
+  ABSL_ASSIGN_OR_RETURN(std::vector<double> lower_bounds, xpress_->GetVarLb());
+  ABSL_ASSIGN_OR_RETURN(std::vector<double> upper_bounds, xpress_->GetVarUb());
+  std::vector<char> types(lower_bounds.size());
+  if (!types.empty()) {
+    ABSL_RETURN_IF_ERROR(xpress_->GetColType(
+        absl::MakeSpan(types), 0, static_cast<int>(types.size()) - 1));
+  }
+  std::vector<int> changed_columns;
+  for (int k = 0; k < variable_updates.lower_bounds().ids_size(); ++k) {
+    const int column =
+        variables_map_.at(variable_updates.lower_bounds().ids(k));
+    lower_bounds[column] = variable_updates.lower_bounds().values(k);
+    changed_columns.push_back(column);
+  }
+  for (int k = 0; k < variable_updates.upper_bounds().ids_size(); ++k) {
+    const int column =
+        variables_map_.at(variable_updates.upper_bounds().ids(k));
+    upper_bounds[column] = variable_updates.upper_bounds().values(k);
+    changed_columns.push_back(column);
+  }
+  for (int k = 0; k < variable_updates.integers().ids_size(); ++k) {
+    const int column = variables_map_.at(variable_updates.integers().ids(k));
+    types[column] =
+        variable_updates.integers().values(k) ? XPRS_INTEGER : XPRS_CONTINUOUS;
+    changed_columns.push_back(column);
+  }
+  for (const int column : changed_columns) {
+    if (types[column] != XPRS_CONTINUOUS &&
+        lower_bounds[column] <= upper_bounds[column] &&
+        std::ceil(lower_bounds[column]) > std::floor(upper_bounds[column])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+absl::Status XpressSolver::UpdateObjective(
+    const ObjectiveUpdatesProto& objective_updates) {
+  if (objective_updates.has_direction_update()) {
+    ABSL_RETURN_IF_ERROR(
+        xpress_->SetObjectiveSense(objective_updates.direction_update()));
+  }
+  if (objective_updates.has_offset_update()) {
+    // Column -1 is the objective constant, which Xpress stores negated.
+    const int constant_column[] = {-1};
+    const double constant[] = {-objective_updates.offset_update()};
+    ABSL_RETURN_IF_ERROR(xpress_->ChgObj(constant_column, constant));
+  }
+  const SparseDoubleVectorProto& coefficients =
+      objective_updates.linear_coefficients();
+  if (!coefficients.ids().empty()) {
+    std::vector<int> columns;
+    columns.reserve(coefficients.ids_size());
+    for (const VarId id : coefficients.ids()) {
+      columns.push_back(variables_map_.at(id));
+    }
+    ABSL_RETURN_IF_ERROR(xpress_->ChgObj(columns, coefficients.values()));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status XpressSolver::UpdateVariables(
+    const VariableUpdatesProto& variable_updates) {
+  std::vector<int> bound_columns;
+  std::vector<char> bound_types;
+  std::vector<double> bound_values;
+  for (int k = 0; k < variable_updates.lower_bounds().ids_size(); ++k) {
+    bound_columns.push_back(
+        variables_map_.at(variable_updates.lower_bounds().ids(k)));
+    bound_types.push_back('L');
+    bound_values.push_back(variable_updates.lower_bounds().values(k));
+  }
+  for (int k = 0; k < variable_updates.upper_bounds().ids_size(); ++k) {
+    bound_columns.push_back(
+        variables_map_.at(variable_updates.upper_bounds().ids(k)));
+    bound_types.push_back('U');
+    bound_values.push_back(variable_updates.upper_bounds().values(k));
+  }
+  if (!bound_columns.empty()) {
+    ABSL_RETURN_IF_ERROR(
+        xpress_->ChgBounds(bound_columns, bound_types, bound_values));
+  }
+
+  const SparseBoolVectorProto& integers = variable_updates.integers();
+  if (!integers.ids().empty()) {
+    std::vector<int> columns;
+    columns.reserve(integers.ids_size());
+    std::vector<char> types;
+    types.reserve(integers.ids_size());
+    for (int k = 0; k < integers.ids_size(); ++k) {
+      columns.push_back(variables_map_.at(integers.ids(k)));
+      types.push_back(integers.values(k) ? XPRS_INTEGER : XPRS_CONTINUOUS);
+    }
+    ABSL_RETURN_IF_ERROR(xpress_->ChgColType(columns, types));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status XpressSolver::UpdateLinearConstraints(
+    const LinearConstraintUpdatesProto& constraint_updates) {
+  const SparseDoubleVectorProto& lower_bounds =
+      constraint_updates.lower_bounds();
+  const SparseDoubleVectorProto& upper_bounds =
+      constraint_updates.upper_bounds();
+  if (lower_bounds.ids().empty() && upper_bounds.ids().empty()) {
+    return absl::OkStatus();
+  }
+  // A row whose two bounds change is rewritten once, from both new bounds.
+  std::vector<LinearConstraintId> changed_ids;
+  changed_ids.reserve(lower_bounds.ids_size() + upper_bounds.ids_size());
+  for (int k = 0; k < lower_bounds.ids_size(); ++k) {
+    linear_constraints_map_.at(lower_bounds.ids(k)).lower_bound =
+        lower_bounds.values(k);
+    changed_ids.push_back(lower_bounds.ids(k));
+  }
+  for (int k = 0; k < upper_bounds.ids_size(); ++k) {
+    linear_constraints_map_.at(upper_bounds.ids(k)).upper_bound =
+        upper_bounds.values(k);
+    changed_ids.push_back(upper_bounds.ids(k));
+  }
+  std::sort(changed_ids.begin(), changed_ids.end());
+  changed_ids.erase(std::unique(changed_ids.begin(), changed_ids.end()),
+                    changed_ids.end());
+
+  std::vector<int> rows;
+  rows.reserve(changed_ids.size());
+  std::vector<char> senses;
+  senses.reserve(changed_ids.size());
+  std::vector<double> rhs;
+  rhs.reserve(changed_ids.size());
+  std::vector<int> range_rows;
+  std::vector<double> ranges;
+  for (const LinearConstraintId id : changed_ids) {
+    const LinearConstraintData& constraint_data =
+        linear_constraints_map_.at(id);
+    char sense = XPRS_EQUAL;
+    double row_rhs = 0.0;
+    double row_range = 0.0;
+    ExtractBounds(constraint_data.lower_bound, constraint_data.upper_bound,
+                  sense, row_rhs, row_range);
+    rows.push_back(constraint_data.constraint_index);
+    senses.push_back(sense);
+    rhs.push_back(row_rhs);
+    if (sense == XPRS_RANGE) {
+      range_rows.push_back(constraint_data.constraint_index);
+      // Inverted bounds give a negative range, which Solve() reports from the
+      // stored bounds (see ListInvertedBounds()). XPRSaddrows() takes the
+      // absolute value of the range, so do the same here.
+      ranges.push_back(std::abs(row_range));
+    }
+  }
+  // The range only applies to range rows, so it is set once the types are.
+  ABSL_RETURN_IF_ERROR(xpress_->ChgRowType(rows, senses));
+  ABSL_RETURN_IF_ERROR(xpress_->ChgRhs(rows, rhs));
+  if (!range_rows.empty()) {
+    ABSL_RETURN_IF_ERROR(xpress_->ChgRhsRange(range_rows, ranges));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status XpressSolver::DeleteVariablesAndLinearConstraints(
+    const ModelUpdateProto& model_update) {
+  if (!model_update.deleted_linear_constraint_ids().empty()) {
+    ABSL_ASSIGN_OR_RETURN(const int num_rows,
+                          xpress_->GetIntAttr(XPRS_ORIGINALROWS));
+    std::vector<int> deleted_rows;
+    deleted_rows.reserve(model_update.deleted_linear_constraint_ids_size());
+    for (const LinearConstraintId id :
+         model_update.deleted_linear_constraint_ids()) {
+      deleted_rows.push_back(linear_constraints_map_.at(id).constraint_index);
+      linear_constraints_map_.erase(id);
+    }
+    std::sort(deleted_rows.begin(), deleted_rows.end());
+    ABSL_RETURN_IF_ERROR(xpress_->DelRows(deleted_rows));
+    const std::vector<int> new_row = IndexAfterDeletion(num_rows, deleted_rows);
+    for (auto& [_, constraint_data] : linear_constraints_map_) {
+      constraint_data.constraint_index =
+          new_row[constraint_data.constraint_index];
+    }
+  }
+
+  if (!model_update.deleted_variable_ids().empty()) {
+    ABSL_ASSIGN_OR_RETURN(const int num_columns,
+                          xpress_->GetIntAttr(XPRS_ORIGINALCOLS));
+    std::vector<int> deleted_columns;
+    deleted_columns.reserve(model_update.deleted_variable_ids_size());
+    for (const VarId id : model_update.deleted_variable_ids()) {
+      deleted_columns.push_back(variables_map_.at(id));
+      variables_map_.erase(id);
+    }
+    std::sort(deleted_columns.begin(), deleted_columns.end());
+    ABSL_RETURN_IF_ERROR(xpress_->DelCols(deleted_columns));
+    const std::vector<int> new_column =
+        IndexAfterDeletion(num_columns, deleted_columns);
+    for (auto& [_, column] : variables_map_) {
+      column = new_column[column];
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<ComputeInfeasibleSubsystemResultProto>
